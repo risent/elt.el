@@ -27,13 +27,60 @@
   :group 'tools
   :prefix "elt-")
 
+(defcustom elt-provider 'ollama
+  "LLM provider to use."
+  :type '(choice (const :tag "Ollama" ollama)
+                 (const :tag "OpenAI" openai)
+                 (const :tag "OpenRouter" openrouter))
+  :group 'elt)
+
 (defcustom elt-ollama-url "http://localhost:11434/api/chat"
   "Ollama API endpoint URL."
   :type 'string
   :group 'elt)
 
-(defcustom elt-ollama-model "qwen3:30b-a3b"
+(defcustom elt-ollama-model "llama2"
   "Default Ollama model to use."
+  :type 'string
+  :group 'elt)
+
+(defcustom elt-openai-api-key ""
+  "OpenAI API key. Can also be set via environment variable OPENAI_API_KEY."
+  :type 'string
+  :group 'elt)
+
+(defcustom elt-openai-model "gpt-4"
+  "OpenAI model to use."
+  :type 'string
+  :group 'elt)
+
+(defcustom elt-openai-url "https://api.openai.com/v1/chat/completions"
+  "OpenAI API endpoint URL."
+  :type 'string
+  :group 'elt)
+
+(defcustom elt-openrouter-api-key ""
+  "OpenRouter API key. Can also be set via environment variable OPENROUTER_API_KEY."
+  :type 'string
+  :group 'elt)
+
+(defcustom elt-openrouter-model "anthropic/claude-3.5-sonnet"
+  "OpenRouter model to use."
+  :type 'string
+  :group 'elt)
+
+(defcustom elt-openrouter-url "https://openrouter.ai/api/v1/chat/completions"
+  "OpenRouter API endpoint URL."
+  :type 'string
+  :group 'elt)
+
+(defcustom elt-openrouter-site-url ""
+  "Optional site URL for OpenRouter API (for statistics)."
+  :type 'string
+  :group 'elt)
+
+(defcustom elt-openrouter-app-name "emacs-elt"
+  "App name for OpenRouter API (for statistics)."
   :type 'string
   :group 'elt)
 
@@ -48,10 +95,78 @@ Otherwise, display in separate buffer."
   :type 'boolean
   :group 'elt)
 
+(defcustom elt-socks-proxy ""
+  "SOCKS5 proxy to use for requests (e.g., "localhost:9050")."
+  :type 'string
+  :group 'elt)
+
 ;;; Internal Variables
 
 (defvar elt--request-buffer nil
   "Buffer for current request.")
+
+;;; API Configuration
+
+(defun elt--get-api-key (provider)
+  "Get API key for PROVIDER, checking custom variable and environment."
+  (cond
+   ((eq provider 'openai)
+    (or (and (not (string-empty-p elt-openai-api-key)) elt-openai-api-key)
+        (getenv "OPENAI_API_KEY")))
+   ((eq provider 'openrouter)
+    (or (and (not (string-empty-p elt-openrouter-api-key)) elt-openrouter-api-key)
+        (getenv "OPENROUTER_API_KEY")))
+   (t nil)))
+
+(defun elt--get-headers (provider)
+  "Get HTTP headers for PROVIDER."
+  (let ((base-headers '(("Content-Type" . "application/json"))))
+    (cond
+     ((eq provider 'openai)
+      (let ((api-key (elt--get-api-key 'openai)))
+        (if api-key
+            (append base-headers `(("Authorization" . ,(format "Bearer %s" api-key))))
+          base-headers)))
+     ((eq provider 'openrouter)
+      (let ((api-key (elt--get-api-key 'openrouter)))
+        (if api-key
+            (append base-headers 
+                    `(("Authorization" . ,(format "Bearer %s" api-key))
+                      ("HTTP-Referer" . ,(or elt-openrouter-site-url ""))
+                      ("X-Title" . ,elt-openrouter-app-name)))
+          base-headers)))
+     (t base-headers))))
+
+(defun elt--get-url (provider)
+  "Get API URL for PROVIDER."
+  (cond
+   ((eq provider 'openai) elt-openai-url)
+   ((eq provider 'openrouter) elt-openrouter-url)
+   ((eq provider 'ollama) elt-ollama-url)
+   (t (error "Unknown provider: %s" provider))))
+
+(defun elt--get-model (provider)
+  "Get model name for PROVIDER."
+  (cond
+   ((eq provider 'openai) elt-openai-model)
+   ((eq provider 'openrouter) elt-openrouter-model)
+   ((eq provider 'ollama) elt-ollama-model)
+   (t (error "Unknown provider: %s" provider))))
+
+(defun elt--build-request-data (provider prompt)
+  "Build request data for PROVIDER with PROMPT."
+  (let ((model (elt--get-model provider))
+        (messages `[((role . "user") (content . ,prompt))]))
+    (cond
+     ((eq provider 'ollama)
+      `((model . ,model)
+        (messages . ,messages)
+        (stream . :json-false)))
+     ((or (eq provider 'openai) (eq provider 'openrouter))
+      `((model . ,model)
+        (messages . ,messages)
+        (stream . :json-false)))
+     (t (error "Unknown provider: %s" provider)))))
 
 ;;; Utility Functions
 
@@ -67,14 +182,24 @@ Otherwise, display in separate buffer."
           (end (min (point-max) (+ (region-end) 200))))
       (buffer-substring-no-properties start end))))
 
-(defun elt--insert-response (response)
-  "Insert RESPONSE into buffer or display it."
+(defun elt--insert-response (response &optional target-buffer target-start target-end)
+  "Insert RESPONSE into buffer or display it.
+If TARGET-BUFFER, TARGET-START, and TARGET-END are provided, 
+replace text in that specific location."
   (if response
       (if elt-insert-response-directly
-          (progn
-            (when (use-region-p)
-              (delete-region (region-beginning) (region-end)))
-            (insert response))
+          (if (and target-buffer target-start target-end)
+              ;; Replace text in specific buffer/location
+              (with-current-buffer target-buffer
+                (save-excursion
+                  (goto-char target-start)
+                  (delete-region target-start target-end)
+                  (insert response)))
+            ;; Fallback to current selection (if any)
+            (progn
+              (when (use-region-p)
+                (delete-region (region-beginning) (region-end)))
+              (insert response)))
         (elt--display-response response))
     (elt--show-error "No response to insert")))
 
@@ -93,28 +218,28 @@ Otherwise, display in separate buffer."
 
 ;;; HTTP Client
 
-(defun elt--parse-response (buffer)
-  "Parse JSON response from BUFFER."
+(defun elt--parse-response (buffer provider)
+  "Parse JSON response from BUFFER for PROVIDER."
   (with-current-buffer buffer
     (goto-char (point-min))
     (when (re-search-forward "^$" nil t)
       (forward-char 1)
       (let ((json-data (buffer-substring-no-properties (point) (point-max))))
         (condition-case err
-            (progn
-              ;; Debug: show raw response
-              (when (> (length json-data) 0)
-                (message "Raw response: %s" (substring json-data 0 (min 200 (length json-data)))))
-              (let ((parsed (json-read-from-string json-data)))
-                ;; Debug: show parsed structure
-                (message "Parsed keys: %s" (mapcar 'car parsed))
-                (cdr (assoc 'content (cdr (assoc 'message parsed))))))
+            (let ((parsed (json-read-from-string json-data)))
+              (cond
+               ((eq provider 'ollama)
+                (cdr (assoc 'content (cdr (assoc 'message parsed)))))
+               ((or (eq provider 'openai) (eq provider 'openrouter))
+                (let ((choices (cdr (assoc 'choices parsed))))
+                  (when (and choices (> (length choices) 0))
+                    (cdr (assoc 'content (cdr (assoc 'message (aref choices 0))))))))
+               (t (error "Unknown provider: %s" provider))))
           (error
-           (elt--show-error (format "Failed to parse response: %s\nRaw data: %s" 
-                                   err (substring json-data 0 (min 100 (length json-data)))))
+           (elt--show-error (format "Failed to parse response: %s" err))
            nil))))))
 
-(defun elt--request-callback (callback-fn)
+(defun elt--request-callback (callback-fn provider)
   "Return a callback function for url-retrieve that calls CALLBACK-FN."
   (lambda (status)
     (unwind-protect
@@ -124,22 +249,36 @@ Otherwise, display in separate buffer."
          ((plist-get status :redirect)
           (elt--show-error "Unexpected redirect"))
          (t
-          (let ((response (elt--parse-response (current-buffer))))
+          (let ((response (elt--parse-response (current-buffer) provider)))
             (if response
                 (funcall callback-fn response)
               (elt--show-error "No response content received")))))
       (kill-buffer (current-buffer)))))
 
 (defun elt--make-request (prompt callback-fn)
-  "Make request to Ollama API with PROMPT and call CALLBACK-FN with response."
-  (let ((url-request-method "POST")
-        (url-request-extra-headers '(("Content-Type" . "application/json")))
-        (url-request-data 
-         (json-encode `((model . ,elt-ollama-model)
-                       (messages . [((role . "user") (content . ,prompt))])
-                       (stream . :json-false)))))
+  "Make request to current provider with PROMPT and call CALLBACK-FN with response."
+  (let* ((provider elt-provider)
+         (url (elt--get-url provider))
+         (headers (elt--get-headers provider))
+         (request-data (elt--build-request-data provider prompt))
+         (url-request-method "POST")
+         (url-request-extra-headers headers)
+         (url-request-data (json-encode request-data))
+         (url-gateway-method (when (and (not (string-empty-p elt-socks-proxy))
+                                        (string-match "\\(.+\\):\\([0-9]+\\)" elt-socks-proxy))
+                               'socks))
+         (url-gateway-host (when url-gateway-method
+                             (match-string 1 elt-socks-proxy)))
+         (url-gateway-service (when url-gateway-method
+                                (string-to-number (match-string 2 elt-socks-proxy)))))
+    
+    ;; Validate API key for external providers
+    (when (and (or (eq provider 'openai) (eq provider 'openrouter))
+               (not (elt--get-api-key provider)))
+      (error "API key required for %s. Set it via customize or environment variable" provider))
+    
     (condition-case err
-        (url-retrieve elt-ollama-url (elt--request-callback callback-fn))
+        (url-retrieve url (elt--request-callback callback-fn provider))
       (error
        (elt--show-error (format "Failed to make request: %s" err))))))
 
@@ -181,14 +320,17 @@ Optional STYLE can specify the rewriting style (e.g., 'formal', 'casual')."
     (if selected-text
         (let ((style-prompt (if style
                                (format "Please rewrite this text in a %s style:\n\n%s" style selected-text)
-                             (format "Please rewrite and improve this text:\n\n%s" selected-text))))
+                             (format "Please rewrite and improve this text:\n\n%s" selected-text)))
+              ;; Capture the current buffer and region info
+              (target-buffer (current-buffer))
+              (target-start (region-beginning))
+              (target-end (region-end)))
           (message "Rewriting selected text...")
           (elt--make-request style-prompt
                              (lambda (response)
-                               (message "Response received: %s" (if response "YES" "NO"))
                                (message "")
                                (if response
-                                   (elt--insert-response response)
+                                   (elt--insert-response response target-buffer target-start target-end)
                                  (elt--show-error "No response received for rewrite")))))
       (message "No text selected"))))
 
@@ -209,24 +351,51 @@ Optional TARGET-LANGUAGE specifies the target language (defaults to English)."
   (let ((selected-text (elt--get-selected-text))
         (target-lang (or target-language "English")))
     (if selected-text
-        (let ((prompt (format "Please translate this text to %s:\n\n%s" target-lang selected-text)))
+        (let ((prompt (format "Please translate this text to %s:\n\n%s" target-lang selected-text))
+              ;; Capture the current buffer and region info
+              (target-buffer (current-buffer))
+              (target-start (region-beginning))
+              (target-end (region-end)))
           (message "Translating selected text...")
           (elt--make-request prompt
                              (lambda (response)
                                (message "")
-                               (elt--insert-response response))))
+                               (if response
+                                   (elt--insert-response response target-buffer target-start target-end)
+                                 (elt--show-error "No response received for translation")))))
       (message "No text selected"))))
 
 ;;; Health Check
 
-(defun elt-check-ollama ()
-  "Check if Ollama is running and accessible."
+(defun elt-check-connection ()
+  "Check if the current provider is accessible."
   (interactive)
-  (message "Checking Ollama connection...")
-  (elt--make-request "Hello"
-                     (lambda (response)
-                       (message "Ollama is running! Response: %s" 
-                               (substring response 0 (min 50 (length response)))))))
+  (let ((provider-name (symbol-name elt-provider)))
+    (message "Checking %s connection..." provider-name)
+    (elt--make-request "Hello"
+                       (lambda (response)
+                         (message "%s is working! Response: %s" 
+                                 (capitalize provider-name)
+                                 (substring response 0 (min 50 (length response))))))))
+
+;;; Provider Management
+
+(defun elt-set-provider (provider)
+  "Set the current LLM provider."
+  (interactive (list (intern (completing-read "Provider: " 
+                                              '("ollama" "openai" "openrouter")
+                                              nil t))))
+  (setq elt-provider provider)
+  (message "ELT provider set to: %s" provider))
+
+(defun elt-show-current-config ()
+  "Show current ELT configuration."
+  (interactive)
+  (let ((provider-name (symbol-name elt-provider))
+        (model (elt--get-model elt-provider))
+        (has-key (if (elt--get-api-key elt-provider) "✓" "✗")))
+    (message "ELT Config: Provider=%s, Model=%s, API Key=%s" 
+             provider-name model has-key)))
 
 ;;; Keymap
 
@@ -236,7 +405,9 @@ Optional TARGET-LANGUAGE specifies the target language (defaults to English)."
     (define-key map (kbd "C-c l e") 'elt-explain)
     (define-key map (kbd "C-c l r") 'elt-rewrite)
     (define-key map (kbd "C-c l t") 'elt-translate)
-    (define-key map (kbd "C-c l c") 'elt-check-ollama)
+    (define-key map (kbd "C-c l c") 'elt-check-connection)
+    (define-key map (kbd "C-c l p") 'elt-set-provider)
+    (define-key map (kbd "C-c l s") 'elt-show-current-config)
     map)
   "Keymap for ELT commands.")
 
