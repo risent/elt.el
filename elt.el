@@ -19,6 +19,7 @@
 
 (require 'json)
 (require 'url)
+(require 'popup)
 
 ;;; Customization
 
@@ -95,8 +96,13 @@ Otherwise, display in separate buffer."
   :type 'boolean
   :group 'elt)
 
+(defcustom elt-translate-use-popup t
+  "If non-nil, display translations in a popup window."
+  :type 'boolean
+  :group 'elt)
+
 (defcustom elt-socks-proxy ""
-  "SOCKS5 proxy to use for requests (e.g., "localhost:9050")."
+  "SOCKS5 proxy to use for requests (e.g., \"localhost:9050\")."
   :type 'string
   :group 'elt)
 
@@ -211,6 +217,10 @@ replace text in that specific location."
       (insert response)
       (goto-char (point-min)))
     (display-buffer buffer)))
+
+(defun elt--display-popup (text)
+  "Display TEXT in a popup."
+  (popup-tip text))
 
 (defun elt--show-error (error-msg)
   "Display ERROR-MSG to user."
@@ -361,7 +371,9 @@ Optional TARGET-LANGUAGE specifies the target language (defaults to English)."
                              (lambda (response)
                                (message "")
                                (if response
-                                   (elt--insert-response response target-buffer target-start target-end)
+                                   (if elt-translate-use-popup
+                                       (elt--display-popup response)
+                                     (elt--insert-response response target-buffer target-start target-end))
                                  (elt--show-error "No response received for translation")))))
       (message "No text selected"))))
 
