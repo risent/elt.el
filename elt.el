@@ -69,12 +69,14 @@ Otherwise, display in separate buffer."
 
 (defun elt--insert-response (response)
   "Insert RESPONSE into buffer or display it."
-  (if elt-insert-response-directly
-      (progn
-        (when (use-region-p)
-          (delete-region (region-beginning) (region-end)))
-        (insert response))
-    (elt--display-response response)))
+  (if response
+      (if elt-insert-response-directly
+          (progn
+            (when (use-region-p)
+              (delete-region (region-beginning) (region-end)))
+            (insert response))
+        (elt--display-response response))
+    (elt--show-error "No response to insert")))
 
 (defun elt--display-response (response)
   "Display RESPONSE in a separate buffer."
@@ -99,10 +101,17 @@ Otherwise, display in separate buffer."
       (forward-char 1)
       (let ((json-data (buffer-substring-no-properties (point) (point-max))))
         (condition-case err
-            (let ((parsed (json-read-from-string json-data)))
-              (cdr (assoc 'content (cdr (assoc 'message parsed)))))
+            (progn
+              ;; Debug: show raw response
+              (when (> (length json-data) 0)
+                (message "Raw response: %s" (substring json-data 0 (min 200 (length json-data)))))
+              (let ((parsed (json-read-from-string json-data)))
+                ;; Debug: show parsed structure
+                (message "Parsed keys: %s" (mapcar 'car parsed))
+                (cdr (assoc 'content (cdr (assoc 'message parsed))))))
           (error
-           (elt--show-error (format "Failed to parse response: %s" err))
+           (elt--show-error (format "Failed to parse response: %s\nRaw data: %s" 
+                                   err (substring json-data 0 (min 100 (length json-data)))))
            nil))))))
 
 (defun elt--request-callback (callback-fn)
@@ -176,8 +185,11 @@ Optional STYLE can specify the rewriting style (e.g., 'formal', 'casual')."
           (message "Rewriting selected text...")
           (elt--make-request style-prompt
                              (lambda (response)
+                               (message "Response received: %s" (if response "YES" "NO"))
                                (message "")
-                               (elt--insert-response response))))
+                               (if response
+                                   (elt--insert-response response)
+                                 (elt--show-error "No response received for rewrite")))))
       (message "No text selected"))))
 
 (defun elt-rewrite-formal ()
