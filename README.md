@@ -80,8 +80,54 @@ After adding this code to your `init.el`, you'll need to restart Emacs or evalua
 - Select text and `C-c l e` - Explain it
 - Select text and `C-c l r` - Rewrite it
 - Select text and `C-c l t` - Translate it
+- `C-c l h` - View response history
+- `C-c l H` - Search response history
+- `C-c l C` - Clear response history
+- `C-c l E` - Export response history
 
 The code includes proper error handling, customization options, and a minor mode with keybindings.
+
+## Response History
+
+ELT automatically tracks all your AI interactions, allowing you to review, search, and reuse previous responses:
+
+### History Features
+
+- **Automatic tracking**: All responses are saved with timestamps, prompts, and metadata
+- **History browser**: View all previous interactions in a dedicated buffer
+- **Search functionality**: Find specific responses by searching prompts or content
+- **Export capability**: Save your history to a file for backup or sharing
+- **Persistence**: Optionally save history between Emacs sessions
+
+### History Commands
+
+- `C-c l h` - Open history browser
+- `C-c l H` - Search history for specific content
+- `C-c l C` - Clear all history (with confirmation)
+- `C-c l E` - Export history to a text file
+
+### History Browser Navigation
+
+In the history buffer, use these keys:
+- `q` - Quit history buffer
+- `n/p` - Navigate up/down
+- `s` - Search history
+- `c` - Clear history
+- `e` - Export history
+- `r` - Refresh history view
+
+### History Configuration
+
+```elisp
+;; Maximum number of responses to keep (default: 50)
+(setq elt-max-history-size 100)
+
+;; Enable persistent history across sessions
+(setq elt-save-history-to-file t)
+
+;; Custom history file location
+(setq elt-history-file "~/.emacs.d/my-elt-history.el")
+```
 
 ## Kiro Integration
 

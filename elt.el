@@ -111,10 +111,33 @@ Otherwise, display in separate buffer."
   :type 'string
   :group 'elt)
 
+(defcustom elt-max-history-size 50
+  "Maximum number of responses to keep in history."
+  :type 'integer
+  :group 'elt)
+
+(defcustom elt-save-history-to-file nil
+  "If non-nil, save response history to file on exit."
+  :type 'boolean
+  :group 'elt)
+
+(defcustom elt-history-file "~/.emacs.d/elt-history.el"
+  "File to save response history to."
+  :type 'string
+  :group 'elt)
+
 ;;; Internal Variables
 
 (defvar elt--request-buffer nil
   "Buffer for current request.")
+
+(defvar elt--response-history nil
+  "List of previous responses with metadata.")
+
+(defvar elt--history-buffer-name "*ELT History*"
+  "Name of buffer to display response history.")
+
+
 
 ;;; API Configuration
 
@@ -178,6 +201,49 @@ Otherwise, display in separate buffer."
         (messages . ,messages)
         (stream . ,(if elt-stream-response :json-true :json-false))))
      (t (error "Unknown provider: %s" provider)))))
+
+;;; Response History Functions
+
+(defun elt--add-to-history (prompt response command-type)
+  "Add PROMPT and RESPONSE to history with COMMAND-TYPE metadata."
+  (let ((entry `((timestamp . ,(current-time))
+                 (prompt . ,prompt)
+                 (response . ,response)
+                 (command . ,command-type)
+                 (provider . ,elt-provider)
+                 (model . ,(elt--get-model elt-provider)))))
+    (push entry elt--response-history)
+    ;; Keep history size under limit
+    (when (> (length elt--response-history) elt-max-history-size)
+      (setq elt--response-history (butlast elt--response-history)))))
+
+(defun elt--format-history-entry (entry)
+  "Format a history ENTRY for display."
+  (let* ((timestamp (cdr (assoc 'timestamp entry)))
+         (prompt (cdr (assoc 'prompt entry)))
+         (response (cdr (assoc 'response entry)))
+         (command (cdr (assoc 'command entry)))
+         (provider (cdr (assoc 'provider entry)))
+         (model (cdr (assoc 'model entry)))
+         (time-str (format-time-string "%Y-%m-%d %H:%M:%S" timestamp))
+         (prompt-preview (if (> (length prompt) 80)
+                            (concat (substring prompt 0 77) "...")
+                          prompt)))
+    (format "[%s] %s (%s/%s)\n  Prompt: %s\n  Response: %s\n%s"
+            time-str
+            (upcase (symbol-name command))
+            (upcase (symbol-name provider))
+            model
+            prompt-preview
+            (if (> (length response) 200)
+                (concat (substring response 0 197) "...")
+              response)
+            (make-string 80 ?-))))
+
+(defun elt--clear-history ()
+  "Clear all response history."
+  (setq elt--response-history nil)
+  (message "ELT response history cleared"))
 
 ;;; Utility Functions
 
@@ -325,6 +391,8 @@ replace text in that specific location."
   (elt--make-request prompt
                      (lambda (response)
                        (message "")
+                       (when response
+                         (elt--add-to-history prompt response 'ask))
                        (when (not elt-stream-response)
                          (elt--display-response response)))))
 
@@ -342,6 +410,8 @@ replace text in that specific location."
           (elt--make-request prompt
                              (lambda (response)
                                (message "")
+                               (when response
+                                 (elt--add-to-history prompt response 'explain))
                                (when (not elt-stream-response)
                                  (elt--display-response response)))))
       (message "No text selected"))))
@@ -366,8 +436,10 @@ Optional STYLE can specify the rewriting style (e.g., 'formal', 'casual')."
                              (lambda (response)
                                (message "")
                                (if response
-                                   (unless elt-stream-response
-                                     (elt--insert-response response target-buffer target-start target-end))
+                                   (progn
+                                     (elt--add-to-history style-prompt response 'rewrite)
+                                     (unless elt-stream-response
+                                       (elt--insert-response response target-buffer target-start target-end)))
                                  (elt--show-error "No response received for rewrite"))))))))
 
 (defun elt-rewrite-formal ()
@@ -399,11 +471,137 @@ Optional TARGET-LANGUAGE specifies the target language (defaults to English)."
                              (lambda (response)
                                (message "")
                                (if response
-                                   (if elt-translate-use-popup
-                                       (elt--display-popup response)
-                                     (unless elt-stream-response
-                                       (elt--insert-response response target-buffer target-start target-end)))
+                                   (progn
+                                     (elt--add-to-history prompt response 'translate)
+                                     (if elt-translate-use-popup
+                                         (elt--display-popup response)
+                                       (unless elt-stream-response
+                                         (elt--insert-response response target-buffer target-start target-end))))
                                  (elt--show-error "No response received for translation"))))))))
+
+;;; History Persistence
+
+(defun elt--save-history-to-file ()
+  "Save response history to file."
+  (when (and elt-save-history-to-file elt--response-history)
+    (condition-case err
+        (with-temp-file elt-history-file
+          (insert ";; ELT Response History\n")
+          (insert ";; Generated automatically - do not edit manually\n\n")
+          (insert "(setq elt--response-history\n")
+          (pp elt--response-history (current-buffer))
+          (insert ")\n"))
+      (error
+       (message "Failed to save ELT history: %s" err)))))
+
+(defun elt--load-history-from-file ()
+  "Load response history from file."
+  (when (and elt-save-history-to-file (file-exists-p elt-history-file))
+    (condition-case err
+        (load-file elt-history-file)
+      (error
+       (message "Failed to load ELT history: %s" err)))))
+
+;;; Response History Commands
+
+(defun elt-history ()
+  "Display response history in a dedicated buffer."
+  (interactive)
+  (if (null elt--response-history)
+      (message "No response history available")
+    (let ((buffer (get-buffer-create elt--history-buffer-name)))
+      (with-current-buffer buffer
+        (let ((inhibit-read-only t))
+          (erase-buffer)
+          (insert "ELT Response History\n")
+          (insert (make-string 80 ?=))
+          (insert "\n\n")
+          (dolist (entry elt--response-history)
+            (insert (elt--format-history-entry entry))
+            (insert "\n\n"))
+          (goto-char (point-min))
+          (elt-history-mode)))
+      (display-buffer buffer))))
+
+(defun elt-history-clear ()
+  "Clear all response history."
+  (interactive)
+  (when (yes-or-no-p "Clear all response history? ")
+    (elt--clear-history)))
+
+(defun elt-history-export ()
+  "Export response history to a file."
+  (interactive)
+  (if (null elt--response-history)
+      (message "No response history to export")
+    (let ((filename (read-file-name "Export history to: " nil "elt-history.txt")))
+      (with-temp-file filename
+        (insert "ELT Response History Export\n")
+        (insert (format "Generated: %s\n" (current-time-string)))
+        (insert (make-string 80 ?=))
+        (insert "\n\n")
+        (dolist (entry elt--response-history)
+          (let* ((timestamp (cdr (assoc 'timestamp entry)))
+                 (prompt (cdr (assoc 'prompt entry)))
+                 (response (cdr (assoc 'response entry)))
+                 (command (cdr (assoc 'command entry)))
+                 (provider (cdr (assoc 'provider entry)))
+                 (model (cdr (assoc 'model entry)))
+                 (time-str (format-time-string "%Y-%m-%d %H:%M:%S" timestamp)))
+            (insert (format "[%s] %s (%s/%s)\n" time-str (upcase (symbol-name command)) 
+                           (upcase (symbol-name provider)) model))
+            (insert (format "Prompt: %s\n" prompt))
+            (insert (format "Response:\n%s\n" response))
+            (insert (make-string 80 ?-))
+            (insert "\n\n"))))
+      (message "History exported to %s" filename))))
+
+(defun elt-history-search (query)
+  "Search response history for QUERY."
+  (interactive "sSearch history: ")
+  (if (null elt--response-history)
+      (message "No response history available")
+    (let ((matches nil))
+      (dolist (entry elt--response-history)
+        (let ((prompt (cdr (assoc 'prompt entry)))
+              (response (cdr (assoc 'response entry))))
+          (when (or (string-match-p (regexp-quote query) prompt)
+                    (string-match-p (regexp-quote query) response))
+            (push entry matches))))
+      (if matches
+          (let ((buffer (get-buffer-create "*ELT History Search*")))
+            (with-current-buffer buffer
+              (let ((inhibit-read-only t))
+                (erase-buffer)
+                (insert (format "ELT History Search Results for: %s\n" query))
+                (insert (make-string 80 ?=))
+                (insert "\n\n")
+                (dolist (entry (reverse matches))
+                  (insert (elt--format-history-entry entry))
+                  (insert "\n\n"))
+                (goto-char (point-min))
+                (elt-history-mode)))
+            (display-buffer buffer))
+        (message "No matches found for: %s" query)))))
+
+;;; History Buffer Mode
+
+(defvar elt-history-mode-map
+  (let ((map (make-sparse-keymap)))
+    (define-key map (kbd "q") 'quit-window)
+    (define-key map (kbd "c") 'elt-history-clear)
+    (define-key map (kbd "e") 'elt-history-export)
+    (define-key map (kbd "s") 'elt-history-search)
+    (define-key map (kbd "r") 'elt-history)
+    (define-key map (kbd "n") 'next-line)
+    (define-key map (kbd "p") 'previous-line)
+    map)
+  "Keymap for ELT history buffer.")
+
+(define-derived-mode elt-history-mode special-mode "ELT-History"
+  "Major mode for ELT response history buffer."
+  (setq buffer-read-only t)
+  (setq truncate-lines nil))
 
 ;;; Health Check
 
@@ -453,6 +651,10 @@ Optional TARGET-LANGUAGE specifies the target language (defaults to English)."
     (define-key map (kbd "C-c l c") 'elt-check-connection)
     (define-key map (kbd "C-c l p") 'elt-set-provider)
     (define-key map (kbd "C-c l s") 'elt-show-current-config)
+    (define-key map (kbd "C-c l h") 'elt-history)
+    (define-key map (kbd "C-c l H") 'elt-history-search)
+    (define-key map (kbd "C-c l C") 'elt-history-clear)
+    (define-key map (kbd "C-c l E") 'elt-history-export)
     map)
   "Keymap for ELT commands.")
 
@@ -467,7 +669,12 @@ Optional TARGET-LANGUAGE specifies the target language (defaults to English)."
 (defun elt-enable ()
   "Enable ELT mode globally."
   (interactive)
-  (elt-mode 1))
+  (elt-mode 1)
+  (elt--load-history-from-file))
+
+;;; Initialization and Cleanup
+
+(add-hook 'kill-emacs-hook 'elt--save-history-to-file)
 
 (provide 'elt)
 ;;; elt.el ends here
