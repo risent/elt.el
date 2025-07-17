@@ -96,6 +96,11 @@ Otherwise, display in separate buffer."
   :type 'boolean
   :group 'elt)
 
+(defcustom elt-stream-response t
+  "If non-nil, stream responses from the LLM."
+  :type 'boolean
+  :group 'elt)
+
 (defcustom elt-translate-use-popup t
   "If non-nil, display translations in a popup window."
   :type 'boolean
@@ -167,11 +172,11 @@ Otherwise, display in separate buffer."
      ((eq provider 'ollama)
       `((model . ,model)
         (messages . ,messages)
-        (stream . :json-false)))
+        (stream . ,(if elt-stream-response :json-true :json-false))))
      ((or (eq provider 'openai) (eq provider 'openrouter))
       `((model . ,model)
         (messages . ,messages)
-        (stream . :json-false)))
+        (stream . ,(if elt-stream-response :json-true :json-false))))
      (t (error "Unknown provider: %s" provider)))))
 
 ;;; Utility Functions
@@ -228,42 +233,39 @@ replace text in that specific location."
 
 ;;; HTTP Client
 
-(defun elt--parse-response (buffer provider)
-  "Parse JSON response from BUFFER for PROVIDER."
-  (with-current-buffer buffer
-    (goto-char (point-min))
-    (when (re-search-forward "^$" nil t)
-      (forward-char 1)
-      (let ((json-data (buffer-substring-no-properties (point) (point-max))))
-        (condition-case err
-            (let ((parsed (json-read-from-string json-data)))
-              (cond
-               ((eq provider 'ollama)
-                (cdr (assoc 'content (cdr (assoc 'message parsed)))))
-               ((or (eq provider 'openai) (eq provider 'openrouter))
-                (let ((choices (cdr (assoc 'choices parsed))))
-                  (when (and choices (> (length choices) 0))
-                    (cdr (assoc 'content (cdr (assoc 'message (aref choices 0))))))))
-               (t (error "Unknown provider: %s" provider))))
-          (error
-           (elt--show-error (format "Failed to parse response: %s" err))
-           nil))))))
+(defun elt--parse-stream-chunk (line provider)
+  "Parse a single line from a streaming response and return the content delta."
+  (let ((json-str (cond
+                   ((string-match "^data: \\(.*\\)$" line) (match-string 1 line))
+                   ((string-match "^{.*}$" line) line)
+                   (t nil))))
+    (when (and json-str (not (string-equal json-str "[DONE]")))
+      (condition-case nil
+          (let ((parsed (json-read-from-string json-str)))
+            (cond
+             ((eq provider 'ollama)
+              (cdr (assoc 'content (cdr (assoc 'message parsed)))))
+             ((or (eq provider 'openai) (eq provider 'openrouter))
+              (let* ((choices (cdr (assoc 'choices parsed)))
+                     (delta (and choices (> (length choices) 0) (cdr (assoc 'delta (aref choices 0))))))
+                (and delta (cdr (assoc 'content delta)))))
+             (t "")))
+        (error "")))))
 
-(defun elt--request-callback (callback-fn provider)
-  "Return a callback function for url-retrieve that calls CALLBACK-FN."
-  (lambda (status)
-    (unwind-protect
+(defun elt--parse-full-response (json-string provider)
+  "Parse non-streaming JSON response from JSON-STRING for PROVIDER."
+  (condition-case err
+      (let ((parsed (json-read-from-string json-string)))
         (cond
-         ((plist-get status :error)
-          (elt--show-error (format "Request failed: %s" (plist-get status :error))))
-         ((plist-get status :redirect)
-          (elt--show-error "Unexpected redirect"))
-         (t
-          (let ((response (elt--parse-response (current-buffer) provider)))
-            (if response
-                (funcall callback-fn response)
-              (elt--show-error "No response content received")))))
-      (kill-buffer (current-buffer)))))
+         ((eq provider 'ollama)
+          (cdr (assoc 'content (cdr (assoc 'message parsed)))))
+         ((or (eq provider 'openai) (eq provider 'openrouter))
+          (let* ((choices (cdr (assoc 'choices parsed)))
+                 (message (and choices (> (length choices) 0) (cdr (assoc 'message (aref choices 0))))))
+            (and message (cdr (assoc 'content message)))))))
+    (error
+     (elt--show-error (format "Failed to parse response: %s" err))
+     nil)))
 
 (defun elt--make-request (prompt callback-fn)
   "Make request to current provider with PROMPT and call CALLBACK-FN with response."
@@ -271,39 +273,60 @@ replace text in that specific location."
          (url (elt--get-url provider))
          (headers (elt--get-headers provider))
          (request-data (elt--build-request-data provider prompt))
-         (url-request-method "POST")
-         (url-request-extra-headers headers)
-         (url-request-data (json-encode request-data))
-         (url-gateway-method (when (and (not (string-empty-p elt-socks-proxy))
-                                        (string-match "\\(.+\\):\\([0-9]+\\)" elt-socks-proxy))
-                               'socks))
-         (url-gateway-host (when url-gateway-method
-                             (match-string 1 elt-socks-proxy)))
-         (url-gateway-service (when url-gateway-method
-                                (string-to-number (match-string 2 elt-socks-proxy)))))
-    
-    ;; Validate API key for external providers
-    (when (and (or (eq provider 'openai) (eq provider 'openrouter))
-               (not (elt--get-api-key provider)))
-      (error "API key required for %s. Set it via customize or environment variable" provider))
-    
-    (condition-case err
-        (url-retrieve url (elt--request-callback callback-fn provider))
-      (error
-       (elt--show-error (format "Failed to make request: %s" err))))))
+         (json-request-data (json-encode request-data))
+         (response-buffer (get-buffer-create elt-response-buffer-name))
+         (proc-buffer (generate-new-buffer "*ELT Stream*"))
+         (full-response-str (make-string 0 0)))
+
+    (when elt-stream-response
+      (with-current-buffer response-buffer (erase-buffer))
+      (display-buffer response-buffer))
+
+    (let* ((curl-command `("curl" "-s" "-N" "-X" "POST" ,url
+                                  ,@(mapcan (lambda (h) (list "-H" (format "%s: %s" (car h) (cdr h)))) headers)
+                                  "-d" ,json-request-data)))
+      (when (and (not (string-empty-p elt-socks-proxy)))
+        (setq curl-command (append curl-command (list "--socks5" elt-socks-proxy))))
+
+      (make-process
+       :name "elt-request"
+       :buffer proc-buffer
+       :command curl-command
+       :sentinel (lambda (proc msg)
+                   (when (memq (process-status proc) '(exit signal))
+                     (kill-buffer (process-buffer proc))
+                     (if elt-stream-response
+                         (funcall callback-fn full-response-str)
+                       (funcall callback-fn (elt--parse-full-response full-response-str provider)))))
+       :filter (lambda (proc string)
+                 (setq full-response-str (concat full-response-str string))
+                 (when elt-stream-response
+                   (with-current-buffer proc-buffer
+                     (goto-char (point-max))
+                     (insert string)
+                     (goto-char (point-min))
+                     (while (re-search-forward "\n" nil t)
+                       (let* ((line (buffer-substring-no-properties (line-beginning-position) (match-beginning 0)))
+                              (chunk (elt--parse-stream-chunk line provider)))
+                         (when chunk
+                           (with-current-buffer response-buffer
+                             (goto-char (point-max))
+                             (insert chunk))))
+                       (delete-region (point-min) (point))))))))))
 
 ;;; Main Functions
 
 (defun elt-ask (prompt)
-  "Ask Ollama a question with PROMPT."
+  "Ask a question with PROMPT."
   (interactive "sAsk: ")
   (when (string-empty-p prompt)
     (error "Prompt cannot be empty"))
-  (message "Asking Ollama...")
+  (message "Asking...")
   (elt--make-request prompt
                      (lambda (response)
                        (message "")
-                       (elt--display-response response))))
+                       (when (not elt-stream-response)
+                         (elt--display-response response)))))
 
 (defun elt-explain ()
   "Explain the currently selected text."
@@ -319,7 +342,8 @@ replace text in that specific location."
           (elt--make-request prompt
                              (lambda (response)
                                (message "")
-                               (elt--display-response response))))
+                               (when (not elt-stream-response)
+                                 (elt--display-response response)))))
       (message "No text selected"))))
 
 (defun elt-rewrite (&optional style)
@@ -336,13 +360,15 @@ Optional STYLE can specify the rewriting style (e.g., 'formal', 'casual')."
               (target-start (region-beginning))
               (target-end (region-end)))
           (message "Rewriting selected text...")
+          (when elt-stream-response
+            (delete-region (region-beginning) (region-end)))
           (elt--make-request style-prompt
                              (lambda (response)
                                (message "")
                                (if response
-                                   (elt--insert-response response target-buffer target-start target-end)
-                                 (elt--show-error "No response received for rewrite")))))
-      (message "No text selected"))))
+                                   (unless elt-stream-response
+                                     (elt--insert-response response target-buffer target-start target-end))
+                                 (elt--show-error "No response received for rewrite"))))))))
 
 (defun elt-rewrite-formal ()
   "Rewrite selected text in formal style."
@@ -367,28 +393,35 @@ Optional TARGET-LANGUAGE specifies the target language (defaults to English)."
               (target-start (region-beginning))
               (target-end (region-end)))
           (message "Translating selected text...")
+          (when (and elt-stream-response (not elt-translate-use-popup))
+            (delete-region (region-beginning) (region-end)))
           (elt--make-request prompt
                              (lambda (response)
                                (message "")
                                (if response
                                    (if elt-translate-use-popup
                                        (elt--display-popup response)
-                                     (elt--insert-response response target-buffer target-start target-end))
-                                 (elt--show-error "No response received for translation")))))
-      (message "No text selected"))))
+                                     (unless elt-stream-response
+                                       (elt--insert-response response target-buffer target-start target-end)))
+                                 (elt--show-error "No response received for translation"))))))))
 
 ;;; Health Check
 
 (defun elt-check-connection ()
   "Check if the current provider is accessible."
   (interactive)
-  (let ((provider-name (symbol-name elt-provider)))
+  (let ((provider-name (symbol-name elt-provider))
+        (original-stream-setting elt-stream-response))
     (message "Checking %s connection..." provider-name)
+    (setq elt-stream-response nil) ; Force non-streaming for simple check
     (elt--make-request "Hello"
                        (lambda (response)
-                         (message "%s is working! Response: %s" 
-                                 (capitalize provider-name)
-                                 (substring response 0 (min 50 (length response))))))))
+                         (setq elt-stream-response original-stream-setting) ; Restore setting
+                         (if (and response (stringp response) (> (length response) 0))
+                             (message "%s is working! Response: %s"
+                                      (capitalize provider-name)
+                                      (substring response 0 (min 50 (length response))))
+                           (elt--show-error "Connection check failed: No response"))))))
 
 ;;; Provider Management
 

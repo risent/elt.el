@@ -1,0 +1,13 @@
+{
+  "name": "Run Tests on Save",
+  "description": "Automatically run tests when Emacs Lisp files are saved",
+  "trigger": {
+    "type": "onSave",
+    "filePattern": "*.el"
+  },
+  "action": {
+    "type": "agent",
+    "prompt": "The file {filePath} was just saved. Please check for any syntax errors and suggest improvements if needed. If there are no issues, confirm that the file looks good."
+  },
+  "enabled": true
+}

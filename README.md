@@ -1,12 +1,16 @@
 # Emacs LLM Tools
 
+[![Kiro Compatible](https://img.shields.io/badge/Kiro-Compatible-blue)](https://github.com/yourusername/elt)
+
 ## Core Features
+
 - **`elt-ask`**: Ask questions directly (C-c l a)
 - **`elt-explain`**: Explain selected text with context (C-c l e)
 - **`elt-rewrite`**: Rewrite selected text with style options (C-c l r)
 - **`elt-translate`**: Translate selected text (C-c l t)
 
 ## Key Features
+
 - **Async requests**: Won't block Emacs while waiting for responses
 - **Context awareness**: `elt-explain` includes surrounding code for better understanding
 - **Flexible response handling**: Can insert directly or show in separate buffer
@@ -15,6 +19,7 @@
 - **Health check**: `elt-check-ollama` to verify connection
 
 ## Usage
+
 1. Save as `elt.el` in your Emacs config directory
 2. Add to your init file:
    ```elisp
@@ -28,7 +33,7 @@
 
 Here is an example of how you can configure `elt.el` in your `init.el` file. You will need to adjust the path to `elt.el` to match your system.
 
-```emacs-lisp
+```elisp
 ;; 1. Add elt.el to your Emacs load-path
 ;;    Replace the path with the actual location of your elt.el file.
 (add-to-list 'load-path "/Users/risent/Code/github/elt.el/")
@@ -76,4 +81,27 @@ After adding this code to your `init.el`, you'll need to restart Emacs or evalua
 - Select text and `C-c l r` - Rewrite it
 - Select text and `C-c l t` - Translate it
 
-The code includes proper error handling, customization options, and a minor mode with keybindings. Want me to explain any specific part or add additional features?
+The code includes proper error handling, customization options, and a minor mode with keybindings.
+
+## Kiro Integration
+
+This project is fully compatible with Kiro IDE, providing enhanced development capabilities:
+
+### Available Kiro Features
+
+- **Project Context**: Detailed project information and development guidelines
+- **API Guidelines**: Best practices for API integrations (loaded when working with API code)
+- **Accessibility Guidelines**: Available on-demand for UI/UX improvements
+- **Automated Testing**: Hooks to check syntax and suggest improvements when saving files
+- **Feature Development**: Spec templates for structured feature development
+- **AWS Documentation**: Integration with AWS documentation tools via MCP
+
+### Using Kiro with this Project
+
+1. Open the project in Kiro IDE
+2. Access project context with `#project-context`
+3. Use `#accessibility` when working on UI improvements
+4. Save `.el` files to trigger automated checks
+5. Follow spec templates when developing new features
+
+For more information about Kiro, visit [Kiro Documentation](https://github.com/yourusername/kiro-docs).
