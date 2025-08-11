@@ -126,6 +126,28 @@ Otherwise, display in separate buffer."
   :type 'string
   :group 'elt)
 
+(defcustom elt-code-generation-languages
+  '("elisp" "python" "javascript" "typescript" "java" "c" "cpp" "rust" "go" "bash" "sql" "html" "css")
+  "List of supported programming languages for code generation."
+  :type '(repeat string)
+  :group 'elt)
+
+(defcustom elt-code-generation-insert-directly t
+  "If non-nil, insert generated code directly into buffer.
+Otherwise, display in separate buffer."
+  :type 'boolean
+  :group 'elt)
+
+(defcustom elt-code-generation-add-comments t
+  "If non-nil, request comments in generated code."
+  :type 'boolean
+  :group 'elt)
+
+(defcustom elt-chat-buffer-name "*ELT Chat*"
+  "Name of the buffer for the interactive chat."
+  :type 'string
+  :group 'elt)
+
 ;;; Internal Variables
 
 (defvar elt--request-buffer nil
@@ -133,6 +155,9 @@ Otherwise, display in separate buffer."
 
 (defvar elt--response-history nil
   "List of previous responses with metadata.")
+
+(defvar elt--chat-history nil
+  "List of messages in the current chat session.")
 
 (defvar elt--history-buffer-name "*ELT History*"
   "Name of buffer to display response history.")
@@ -187,10 +212,13 @@ Otherwise, display in separate buffer."
    ((eq provider 'ollama) elt-ollama-model)
    (t (error "Unknown provider: %s" provider))))
 
-(defun elt--build-request-data (provider prompt)
-  "Build request data for PROVIDER with PROMPT."
+(defun elt--build-request-data (provider prompt &optional for-chat)
+  "Build request data for PROVIDER with PROMPT.
+If FOR-CHAT is non-nil, use the chat history."
   (let ((model (elt--get-model provider))
-        (messages `[((role . "user") (content . ,prompt))]))
+        (messages (if for-chat
+                      elt--chat-history
+                    `[((role . "user") (content . ,prompt))])))
     (cond
      ((eq provider 'ollama)
       `((model . ,model)
@@ -333,12 +361,12 @@ replace text in that specific location."
      (elt--show-error (format "Failed to parse response: %s" err))
      nil)))
 
-(defun elt--make-request (prompt callback-fn)
+(defun elt--make-request (prompt callback-fn &optional for-chat)
   "Make request to current provider with PROMPT and call CALLBACK-FN with response."
   (let* ((provider elt-provider)
          (url (elt--get-url provider))
          (headers (elt--get-headers provider))
-         (request-data (elt--build-request-data provider prompt))
+         (request-data (elt--build-request-data provider prompt for-chat))
          (json-request-data (json-encode request-data))
          (response-buffer (get-buffer-create elt-response-buffer-name))
          (proc-buffer (generate-new-buffer "*ELT Stream*"))
@@ -379,6 +407,209 @@ replace text in that specific location."
                              (goto-char (point-max))
                              (insert chunk))))
                        (delete-region (point-min) (point))))))))))
+
+;;; Code Generation Functions
+
+(defun elt--detect-language-from-buffer ()
+  "Detect programming language from current buffer's major mode."
+  (let ((mode-name (symbol-name major-mode)))
+    (cond
+     ((string-match-p "emacs-lisp\\|lisp" mode-name) "elisp")
+     ((string-match-p "python" mode-name) "python")
+     ((string-match-p "javascript\\|js" mode-name) "javascript")
+     ((string-match-p "typescript\\|ts" mode-name) "typescript")
+     ((string-match-p "java" mode-name) "java")
+     ((string-match-p "c-mode" mode-name) "c")
+     ((string-match-p "c\\+\\+" mode-name) "cpp")
+     ((string-match-p "rust" mode-name) "rust")
+     ((string-match-p "go" mode-name) "go")
+     ((string-match-p "sh\\|bash" mode-name) "bash")
+     ((string-match-p "sql" mode-name) "sql")
+     ((string-match-p "html" mode-name) "html")
+     ((string-match-p "css" mode-name) "css")
+     (t "python")))) ; Default fallback
+
+(defun elt--build-code-generation-prompt (description language)
+  "Build a code generation prompt from DESCRIPTION and LANGUAGE."
+  (let ((base-prompt (format "Generate %s code for the following requirement:\n\n%s" 
+                            language description))
+        (comment-instruction (if elt-code-generation-add-comments
+                               "\n\nPlease include helpful comments in the code."
+                             "\n\nPlease provide clean code without comments."))
+        (format-instruction (format "\n\nReturn only the %s code, without explanations or markdown formatting." language)))
+    (concat base-prompt comment-instruction format-instruction)))
+
+(defun elt--insert-generated-code (code &optional target-buffer target-point)
+  "Insert generated CODE into buffer at appropriate location."
+  (if elt-code-generation-insert-directly
+      (if (and target-buffer target-point)
+          (with-current-buffer target-buffer
+            (save-excursion
+              (goto-char target-point)
+              (insert code)))
+        (insert code))
+    (let ((buffer (get-buffer-create "*ELT Generated Code*")))
+      (with-current-buffer buffer
+        (erase-buffer)
+        (insert code)
+        (goto-char (point-min))
+        ;; Try to set appropriate major mode based on detected language
+        (let ((language (elt--detect-language-from-buffer)))
+          (cond
+           ((string= language "python") (python-mode))
+           ((string= language "javascript") (js-mode))
+           ((string= language "elisp") (emacs-lisp-mode))
+           ((string= language "java") (java-mode))
+           ((string= language "c") (c-mode))
+           ((string= language "cpp") (c++-mode))
+           ((string= language "rust") (rust-mode))
+           ((string= language "go") (go-mode))
+           ((string= language "bash") (sh-mode))
+           ((string= language "sql") (sql-mode))
+           ((string= language "html") (html-mode))
+           ((string= language "css") (css-mode)))))
+      (display-buffer buffer))))
+
+;;; Code Generation Commands
+
+(defun elt-generate-code (description &optional language)
+  "Generate code based on DESCRIPTION in specified LANGUAGE.
+If LANGUAGE is not provided, it will be detected from the current buffer's major mode."
+  (interactive "sDescribe what code you want to generate: ")
+  (let* ((target-language (or language (elt--detect-language-from-buffer)))
+         (prompt (elt--build-code-generation-prompt description target-language))
+         (target-buffer (current-buffer))
+         (target-point (point)))
+    (message "Generating %s code..." target-language)
+    (elt--make-request prompt
+                       (lambda (response)
+                         (message "")
+                         (if response
+                             (progn
+                               (elt--add-to-history prompt response 'generate-code)
+                               (unless elt-stream-response
+                                 (elt--insert-generated-code response target-buffer target-point)))
+                           (elt--show-error "No response received for code generation"))))))
+
+(defun elt-generate-code-with-language (description language)
+  "Generate code based on DESCRIPTION in specific LANGUAGE."
+  (interactive 
+   (list (read-string "Describe what code you want to generate: ")
+         (completing-read "Programming language: " 
+                         elt-code-generation-languages nil t)))
+  (elt-generate-code description language))
+
+(defun elt-generate-function (function-name description &optional language)
+  "Generate a function named FUNCTION-NAME based on DESCRIPTION in LANGUAGE."
+  (interactive "sFunction name: \nsFunction description: ")
+  (let* ((target-language (or language (elt--detect-language-from-buffer)))
+         (enhanced-description (format "Create a function named '%s' that %s" 
+                                     function-name description))
+         (prompt (elt--build-code-generation-prompt enhanced-description target-language))
+         (target-buffer (current-buffer))
+         (target-point (point)))
+    (message "Generating %s function '%s'..." target-language function-name)
+    (elt--make-request prompt
+                       (lambda (response)
+                         (message "")
+                         (if response
+                             (progn
+                               (elt--add-to-history prompt response 'generate-function)
+                               (unless elt-stream-response
+                                 (elt--insert-generated-code response target-buffer target-point)))
+                           (elt--show-error "No response received for function generation"))))))
+
+(defun elt-generate-class (class-name description &optional language)
+  "Generate a class named CLASS-NAME based on DESCRIPTION in LANGUAGE."
+  (interactive "sClass name: \nsClass description: ")
+  (let* ((target-language (or language (elt--detect-language-from-buffer)))
+         (enhanced-description (format "Create a class named '%s' that %s" 
+                                     class-name description))
+         (prompt (elt--build-code-generation-prompt enhanced-description target-language))
+         (target-buffer (current-buffer))
+         (target-point (point)))
+    (message "Generating %s class '%s'..." target-language class-name)
+    (elt--make-request prompt
+                       (lambda (response)
+                         (message "")
+                         (if response
+                             (progn
+                               (elt--add-to-history prompt response 'generate-class)
+                               (unless elt-stream-response
+                                 (elt--insert-generated-code response target-buffer target-point)))
+                           (elt--show-error "No response received for class generation"))))))
+
+(defun elt-generate-tests ()
+  "Generate unit tests for the currently selected code."
+  (interactive)
+  (let ((selected-text (elt--get-selected-text)))
+    (if selected-text
+        (let* ((language (elt--detect-language-from-buffer))
+               (prompt (format "Generate comprehensive unit tests for this %s code:\n\n%s\n\nInclude test cases for normal operation, edge cases, and error conditions." 
+                              language selected-text))
+               (target-buffer (current-buffer))
+               (target-point (if (use-region-p) (region-end) (point))))
+          (message "Generating unit tests...")
+          (elt--make-request prompt
+                             (lambda (response)
+                               (message "")
+                               (if response
+                                   (progn
+                                     (elt--add-to-history prompt response 'generate-tests)
+                                     (unless elt-stream-response
+                                       (elt--insert-generated-code response target-buffer target-point)))
+                                 (elt--show-error "No response received for test generation")))))
+      (message "No code selected for test generation"))))
+
+(defun elt-add-comments ()
+  "Add comprehensive comments to the currently selected code."
+  (interactive)
+  (let ((selected-text (elt--get-selected-text)))
+    (if selected-text
+        (let* ((language (elt--detect-language-from-buffer))
+               (prompt (format "Add comprehensive comments and documentation to this %s code. Explain what each part does, include parameter descriptions, return values, and any important notes:\n\n%s" 
+                              language selected-text))
+               (target-buffer (current-buffer))
+               (target-start (region-beginning))
+               (target-end (region-end)))
+          (message "Adding comments to code...")
+          (when elt-stream-response
+            (delete-region (region-beginning) (region-end)))
+          (elt--make-request prompt
+                             (lambda (response)
+                               (message "")
+                               (if response
+                                   (progn
+                                     (elt--add-to-history prompt response 'add-comments)
+                                     (unless elt-stream-response
+                                       (elt--insert-response response target-buffer target-start target-end)))
+                                 (elt--show-error "No response received for comment generation")))))
+      (message "No code selected for commenting"))))
+
+(defun elt-optimize-code ()
+  "Optimize the currently selected code for better performance."
+  (interactive)
+  (let ((selected-text (elt--get-selected-text)))
+    (if selected-text
+        (let* ((language (elt--detect-language-from-buffer))
+               (prompt (format "Optimize this %s code for better performance, readability, and best practices. Explain the improvements made:\n\n%s" 
+                              language selected-text))
+               (target-buffer (current-buffer))
+               (target-start (region-beginning))
+               (target-end (region-end)))
+          (message "Optimizing code...")
+          (when elt-stream-response
+            (delete-region (region-beginning) (region-end)))
+          (elt--make-request prompt
+                             (lambda (response)
+                               (message "")
+                               (if response
+                                   (progn
+                                     (elt--add-to-history prompt response 'optimize-code)
+                                     (unless elt-stream-response
+                                       (elt--insert-response response target-buffer target-start target-end)))
+                                 (elt--show-error "No response received for code optimization")))))
+      (message "No code selected for optimization"))))
 
 ;;; Main Functions
 
@@ -479,7 +710,19 @@ Optional TARGET-LANGUAGE specifies the target language (defaults to English)."
                                          (elt--insert-response response target-buffer target-start target-end))))
                                  (elt--show-error "No response received for translation"))))))))
 
+(defun elt-chat ()
+  "Start an interactive chat session with the LLM."
+  (interactive)
+  (let ((buffer (get-buffer-create elt-chat-buffer-name)))
+    (with-current-buffer buffer
+      (elt-chat-mode)
+      (elt-chat--setup-buffer)
+					; (display-buffer buffer)
+      (switch-to-buffer buffer)
+      )))
+
 ;;; History Persistence
+
 
 (defun elt--save-history-to-file ()
   "Save response history to file."
@@ -603,7 +846,149 @@ Optional TARGET-LANGUAGE specifies the target language (defaults to English)."
   (setq buffer-read-only t)
   (setq truncate-lines nil))
 
+;;; Chat Mode
+
+(defvar elt-chat-mode-map
+  (let ((map (make-sparse-keymap)))
+    (define-key map (kbd "C-c C-c") 'elt-chat--send-message)
+    (define-key map (kbd "C-c C-r") 'elt-chat-regenerate-response)
+    (define-key map (kbd "C-c C-e") 'elt-chat-edit-last-message)
+    (define-key map (kbd "C-c C-y") 'elt-chat-copy-last-response)
+    (define-key map (kbd "C-c C-h") 'elt-chat-view-history)
+    (define-key map (kbd "C-c C-x") 'elt-chat-export-session)
+    (define-key map (kbd "C-c C-s") 'elt-chat-reset-session)
+    (define-key map (kbd "C-c C-m") 'elt-chat-change-model)
+    (define-key map (kbd "C-c C-t") 'elt-chat-toggle-streaming)
+    (define-key map (kbd "C-c C-q") 'kill-buffer-and-window)
+    (define-key map (kbd "C-c ?") 'elt-chat-help)
+    map)
+  "Keymap for ELT chat mode.")
+
+
+(define-derived-mode elt-chat-mode special-mode "ELT-Chat"
+  "Major mode for interactive chat with an LLM."
+  :syntax-table nil
+  :keymap elt-chat-mode-map
+  (setq-local truncate-lines t)
+  (setq-local word-wrap t)
+  (setq-local buffer-read-only t))
+
+
+(defun elt-chat--setup-buffer () "Set up the initial state of the chat buffer." (let ((inhibit-read-only t)) (erase-buffer) (setq elt--chat-history nil) (insert "Welcome to ELT Chat!\n\n") (insert "Press C-c C-c to send a message via the minibuffer.\n") (insert "Type C-c ? for help.\n") (insert (make-string (window-width) ?-) "\n")) (setq-local buffer-read-only t))
+
+
+(defun elt-chat--scroll-to-end () "Keep point at the end of the buffer." (when (eq major-mode 'elt-chat-mode) (goto-char (point-max))))
+
+(defun elt-chat--insert-message (role message) "Insert a message into the chat buffer with ROLE and MESSAGE." (let ((inhibit-read-only t)) (with-current-buffer (get-buffer-create elt-chat-buffer-name) (goto-char (point-max)) (unless (bolp) (insert "\n")) (insert (format "**%s**:\n%s\n\n" (capitalize (symbol-name role)) message)) (goto-char (point-max)))))
+
+
+
+(defun elt-chat--send-message (message)
+  "Send a MESSAGE to the LLM, reading from minibuffer if interactive."
+  (interactive "sUser: ")
+  (when (and message (not (string-empty-p message)))
+    (elt-chat--insert-message 'user message)
+    (setq elt--chat-history (append elt--chat-history `(((role . "user") (content . ,message)))))
+    (message "Sending message...")
+    (elt--make-request message
+                       (lambda (response)
+                         (message "")
+                         (setq elt--chat-history (append elt--chat-history `(((role . "assistant") (content . ,response)))))
+                         (elt-chat--insert-message 'assistant response)
+                         (elt--add-to-history message response 'chat))
+                       t)))
+
+
+(defun elt-chat-regenerate-response ()
+  "Regenerate the last response from the assistant."
+  (interactive)
+  (when (and (>= (length elt--chat-history) 2)
+             (string= (cdr (assoc 'role (car (last elt--chat-history)))) "assistant"))
+    (let* ((last-user-message (cadr (reverse elt--chat-history))))
+      (when (string= (cdr (assoc 'role last-user-message)) "user")
+        (let ((prompt (cdr (assoc 'content last-user-message))))
+          ;; Remove the last user/assistant pair from history
+          (setq elt--chat-history (butlast elt--chat-history 2))
+          ;; Resend the user's last prompt
+          (elt-chat--send-message prompt))))))
+
+(defun elt-chat-edit-last-message ()
+  "Edit the last user message and resend it."
+  (interactive)
+  (when (and (>= (length elt--chat-history) 1) (string= (cdr (assoc 'role (car (last elt--chat-history)))) "user"))
+    (let* ((last-message (car (last elt--chat-history)))
+           (content (cdr (assoc 'content last-message)))
+           (new-content (read-from-minibuffer "Edit message: " content)))
+      (when (not (string-equal content new-content))
+        (setq elt--chat-history (butlast elt--chat-history))
+        (elt-chat--send-message new-content)))))
+
+(defun elt-chat-copy-last-response ()
+  "Copy the last assistant response to the kill ring."
+  (interactive)
+  (when (and elt--chat-history
+             (string= (cdr (assoc 'role (car (last elt--chat-history)))) "assistant"))
+    (let ((last-response (cdr (assoc 'content (car (last elt--chat-history))))))
+      (kill-new last-response)
+      (message "Copied last response to kill ring"))))
+
+(defun elt-chat-export-session ()
+  "Export the current chat session to a file."
+  (interactive)
+  (let ((filename (read-file-name "Export chat to: " nil "elt-chat.txt")))
+    (with-temp-file filename
+      (insert (buffer-string)))
+    (message "Chat session exported to %s" filename)))
+
+(defun elt-chat-view-history ()
+  "View the full response history."
+  (interactive)
+  (elt-history))
+
+(defun elt-chat-toggle-streaming ()
+  "Toggle streaming of responses."
+  (interactive)
+  (setq elt-stream-response (not elt-stream-response))
+  (message "Streaming is now %s" (if elt-stream-response "ON" "OFF")))
+
+
+;; (defun elt-chat-toggle-read-only ()
+;;   "Toggle streaming of responses."
+;;   (interactive)
+;;   (setq buffer-read-only (not buffer-read-only))
+;;   (message "Buffer read only is now %s" (if buffer-read-only "ON" "OFF")))
+
+
+
+(defun elt-chat-change-model ()
+  "Change the current LLM model."
+  (interactive)
+  (let* ((provider elt-provider)
+         (current-model (elt--get-model provider))
+         (new-model (read-from-minibuffer (format "New model for %s (current: %s): " 
+                                                (symbol-name provider) current-model))))
+    (cond
+     ((eq provider 'ollama) (setq elt-ollama-model new-model))
+     ((eq provider 'openai) (setq elt-openai-model new-model))
+     ((eq provider 'openrouter) (setq elt-openrouter-model new-model)))
+    (message "Model changed to: %s" new-model)))
+
+(defun elt-chat-show-config ()
+  "Show the current ELT configuration."
+  (interactive)
+  (elt-show-current-config))
+
+(defun elt-chat-reset-session ()
+  "Reset the current chat session."
+  (interactive)
+  (when (yes-or-no-p "Reset chat session? This will clear the buffer and history. ")
+    (elt-chat--setup-buffer)))
+
+(defun elt-chat-help () "Show help for ELT Chat." (interactive) (with-help-window "*ELT Chat Help*" (princ "ELT Chat Help\n\n") (princ "Keybindings:\n") (princ "  C-c C-c   Send message (from minibuffer)\n") (princ "  C-c C-r   Regenerate last response\n") (princ "  C-c C-e   Edit last user message\n") (princ "  C-c C-y   Copy last response\n") (princ "  C-c C-h   View full history\n") (princ "  C-c C-x   Export chat session\n") (princ "  C-c C-s   Reset chat session\n") (princ "  C-c C-m   Change LLM model\n") (princ "  C-c C-t   Toggle streaming\n") (princ "  C-c C-q   Quit chat\n") (princ "  C-c ?     Show this help\n")))
+
+
 ;;; Health Check
+
 
 (defun elt-check-connection ()
   "Check if the current provider is accessible."
@@ -644,17 +1029,29 @@ Optional TARGET-LANGUAGE specifies the target language (defaults to English)."
 
 (defvar elt-mode-map
   (let ((map (make-sparse-keymap)))
+    ;; Core commands
     (define-key map (kbd "C-c l a") 'elt-ask)
+    (define-key map (kbd "C-c l x") 'elt-chat)
     (define-key map (kbd "C-c l e") 'elt-explain)
     (define-key map (kbd "C-c l r") 'elt-rewrite)
     (define-key map (kbd "C-c l t") 'elt-translate)
+    ;; Code generation commands
+    (define-key map (kbd "C-c l g") 'elt-generate-code)
+    (define-key map (kbd "C-c l G") 'elt-generate-code-with-language)
+    (define-key map (kbd "C-c l f") 'elt-generate-function)
+    (define-key map (kbd "C-c l C-c") 'elt-generate-class)
+    (define-key map (kbd "C-c l T") 'elt-generate-tests)
+    (define-key map (kbd "C-c l d") 'elt-add-comments)
+    (define-key map (kbd "C-c l o") 'elt-optimize-code)
+    ;; History commands
+    (define-key map (kbd "C-c l h") 'elt-history)
+    (define-key map (kbd "C-c l H") 'elt-history-search)
+    (define-key map (kbd "C-c l C-h") 'elt-history-clear)
+    (define-key map (kbd "C-c l E") 'elt-history-export)
+    ;; System commands
     (define-key map (kbd "C-c l c") 'elt-check-connection)
     (define-key map (kbd "C-c l p") 'elt-set-provider)
     (define-key map (kbd "C-c l s") 'elt-show-current-config)
-    (define-key map (kbd "C-c l h") 'elt-history)
-    (define-key map (kbd "C-c l H") 'elt-history-search)
-    (define-key map (kbd "C-c l C") 'elt-history-clear)
-    (define-key map (kbd "C-c l E") 'elt-history-export)
     map)
   "Keymap for ELT commands.")
 
